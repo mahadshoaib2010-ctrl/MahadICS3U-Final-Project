@@ -1,5 +1,6 @@
 from ursina import *
 import random
+import math
 
 app = Ursina()
 window.title = 'The Dungeon of Time 3D'
@@ -11,11 +12,29 @@ ROLL_TIME = 0.45
 ROLL_COOLDOWN = 0.25
 BOUNDARY = 39
 GRAVITY = 30
-MAX_CLIMB = 3.5        # tallest ledge (measured from your feet) you can climb
+MAX_CLIMB = 3.5          # tallest ledge (measured from your feet) you can climb
 SWING_TIME = 0.35
 SWORD_RANGE = 2.6
 SWORD_DAMAGE = 20
 PLAYER_MAX_HP = 100
+
+# ledge jump (walking off a high edge makes you leap instead of drop)
+LEDGE_DROP_MIN = 1.0     # drops smaller than this are just walked down
+LEDGE_JUMP_SPEED = 9     # how fast you travel forward during the leap
+LEDGE_JUMP_UP = 7        # how hard you hop upward at the start
+
+# enemies
+ENEMY_HP = 60
+ENEMY_SPEED = 3.5
+ENEMY_DAMAGE = 15
+ENEMY_ATTACK_RANGE = 1.8
+AGGRO_ON_SIGHT = False   # False = enemies stay passive until you hit them
+SIGHT_RANGE = 12         # only used when AGGRO_ON_SIGHT is True
+
+# Z-targeting
+Z_TARGET_HOLD = True     # True = hold right mouse, False = click to lock / click again to release
+TARGET_RANGE = 20        # how close an enemy must be to lock on
+TARGET_BREAK_RANGE = 28  # lock-on drops if the enemy gets farther than this
 
 # ---------- World ----------
 ground = Entity(model='plane', scale=80, texture='grass',
@@ -24,7 +43,7 @@ ground = Entity(model='plane', scale=80, texture='grass',
 random.seed(1)
 for _ in range(25):
     x, z = random.uniform(-35, 35), random.uniform(-35, 35)
-    if abs(x) < 14 and -8 < z < 28:   # keep the start and climbing areas clear
+    if abs(x) < 14 and -14 < z < 28:   # keep the start, enemy, and climbing areas clear
         continue
     Entity(model='cube', color=color.gray, position=(x, 2, z),
            scale=(2, 4, 2), collider='box')
@@ -53,19 +72,23 @@ player.roll_dir = Vec3(0, 0, 1)
 player.vy = 0
 player.grounded = True
 player.climbing = False
+player.jumping = False     # mid ledge-jump
+player.jump_dir = Vec3(0, 0, 1)
 player.attacking = False
 player.attack_t = 0
 player.swing_hits = set()
 player.hp = PLAYER_MAX_HP
 player.invuln = 0
 player.dead = False
+player.target = None       # the enemy you're Z-targeting
+player.recenter = False    # camera swings behind you when nothing is in range
 
 # ---------- Sword (only visible while swinging) ----------
 sword = Entity(enabled=False)
 Entity(parent=sword, model='cube', color=color.light_gray,
        scale=(0.15, 0.1, 1.6), position=(0, 0, 1.1))
 
-# ---------- Health bar (HUD) ----------
+# ---------- HUD ----------
 Text(text='HEALTH', parent=camera.ui, position=(-0.85, 0.48), scale=0.9)
 hp_bg = Entity(parent=camera.ui, model='quad', color=color.black66,
                origin=(-.5, 0), position=(-0.85, 0.45), scale=(0.4, 0.035))
@@ -74,11 +97,23 @@ hp_fill = Entity(parent=camera.ui, model='quad', color=color.red,
 death_text = Text(text='YOU DIED', origin=(0, 0), scale=3, color=color.red)
 death_text.enabled = False
 
+# black cinema bars while Z-targeting, like Ocarina of Time
+top_bar = Entity(parent=camera.ui, model='quad', color=color.black, scale=(3, 0.1), y=0.5, z=1)
+bottom_bar = Entity(parent=camera.ui, model='quad', color=color.black, scale=(3, 0.1), y=-0.5, z=1)
+top_bar.enabled = False
+bottom_bar.enabled = False
+
+# yellow diamond that floats over the locked-on enemy
+marker = Entity()
+Entity(parent=marker, model='cube', color=color.yellow, scale=0.45, rotation=(45, 0, 45))
+marker.t = 0
+marker.enabled = False
+
 def update_hp_bar():
     hp_fill.scale_x = 0.4 * max(player.hp, 0) / PLAYER_MAX_HP
 
 def damage_player(amount):
-    """Enemies will call this later. Rolling and the hit cooldown protect you."""
+    """Enemies call this. Rolling and the hit cooldown protect you."""
     if player.dead or player.rolling or player.invuln > 0:
         return
     player.hp -= amount
@@ -87,6 +122,8 @@ def damage_player(amount):
     if player.hp <= 0:
         player.dead = True
         player.visible = False
+        player.target = None
+        player.recenter = False
         sword.enabled = False
         death_text.enabled = True
         invoke(respawn, delay=2)
@@ -94,7 +131,9 @@ def damage_player(amount):
 def respawn():
     player.hp = PLAYER_MAX_HP
     player.dead = False
-    player.rolling = player.attacking = player.climbing = False
+    player.rolling = player.attacking = player.climbing = player.jumping = False
+    player.target = None
+    player.recenter = False
     player.rotation_x = 0
     player.position = (0, 1.02, 0)
     player.vy = 0
@@ -103,36 +142,121 @@ def respawn():
     death_text.enabled = False
     update_hp_bar()
 
-# ---------- Training dummies ----------
+# ---------- Enemies ----------
 targets = []
 
-class Dummy(Entity):
+class Enemy(Entity):
     def __init__(self, x, z):
         super().__init__(position=(x, 0, z))
-        self.max_hp = 60
-        self.hp = 60
-        self.body = Entity(parent=self, model='cube', color=color.red,
+        self.max_hp = ENEMY_HP
+        self.hp = ENEMY_HP
+        self.aggro = False
+        self.state = 'idle'      # idle -> chase -> windup -> recover -> chase ...
+        self.state_t = 0
+        self.knock = Vec3(0, 0, 0)
+        self.dead = False
+        self.base_color = color.red
+        self.body = Entity(parent=self, model='cube', color=self.base_color,
                            scale=(1.2, 2, 1.2), y=1, collider='box')
+        Entity(parent=self, model='cube', color=color.white,      # "face" so you can see where it looks
+               scale=(0.8, 0.3, 0.2), position=(0, 1.5, 0.62))
         self.bar_bg = Entity(parent=self, model='quad', color=color.black,
                              scale=(1.5, 0.2), y=2.7, billboard=True)
         self.bar_fill = Entity(parent=self.bar_bg, model='quad', color=color.lime,
                                origin=(-.5, 0), x=-.5, z=-.01, scale=(1, 0.8))
         targets.append(self)
 
+    def refresh_color(self):
+        if self.dead:
+            return
+        self.body.color = color.yellow if self.state == 'windup' else self.base_color
+
+    def step(self, delta):
+        """Move with wall collision (same idea as the player)."""
+        for axis in ('x', 'z'):
+            d = delta.x if axis == 'x' else delta.z
+            if d == 0:
+                continue
+            s = 1 if d > 0 else -1
+            dir_vec = Vec3(s, 0, 0) if axis == 'x' else Vec3(0, 0, s)
+            hit = raycast(Vec3(self.x, 0.5, self.z), dir_vec,
+                          distance=0.7 + abs(d), ignore=[self.body])
+            if hit.hit:
+                continue
+            if axis == 'x':
+                self.x += d
+            else:
+                self.z += d
+        self.x = clamp(self.x, -BOUNDARY, BOUNDARY)
+        self.z = clamp(self.z, -BOUNDARY, BOUNDARY)
+
     def take_damage(self, amount):
         self.hp -= amount
         self.bar_fill.scale_x = max(self.hp, 0) / self.max_hp
         if self.hp <= 0:
+            self.dead = True
             targets.remove(self)
+            if player.target is self:      # let go of the lock-on before this enemy is destroyed
+                release_target()
             x, z = self.x, self.z
             destroy(self)
-            invoke(Dummy, x, z, delay=3)   # respawn for more testing
-        else:
-            self.body.color = color.white
-            invoke(setattr, self.body, 'color', color.red, delay=0.1)
+            invoke(respawn_enemy, x, z, delay=3)   # comes back so you can keep testing
+            return
+        self.aggro = True                   # getting hit wakes it up
+        if self.state == 'windup':          # a hit interrupts its attack
+            self.state, self.state_t = 'recover', 0
+        elif self.state == 'idle':
+            self.state = 'chase'
+        away = Vec3(self.x - player.x, 0, self.z - player.z)
+        if away.length() > 0:
+            self.knock = away.normalized() * 9
+        self.body.color = color.white
+        invoke(self.refresh_color, delay=0.1)
 
-Dummy(6, -6)
-Dummy(-6, -6)
+    def update(self):
+        if self.dead:
+            return
+        if self.knock.length() > 0.2:       # knockback slide
+            self.step(self.knock * time.dt)
+            self.knock = lerp(self.knock, Vec3(0, 0, 0), min(1, 8 * time.dt))
+        to = Vec3(player.x - self.x, 0, player.z - self.z)
+        dist = to.length()
+        if AGGRO_ON_SIGHT and dist < SIGHT_RANGE:
+            self.aggro = True
+        if not self.aggro or player.dead or dist == 0:
+            return                          # passive: does nothing
+        if self.state == 'idle':
+            self.state = 'chase'
+        self.look_at(Vec3(player.x, self.y, player.z))
+        self.state_t += time.dt
+        if self.state == 'chase':
+            if dist > ENEMY_ATTACK_RANGE:
+                self.step(to.normalized() * ENEMY_SPEED * time.dt)
+            else:
+                self.state, self.state_t = 'windup', 0     # starts flashing yellow
+                self.refresh_color()
+        elif self.state == 'windup':
+            if self.state_t >= 0.5:
+                close = dist <= ENEMY_ATTACK_RANGE + 0.6
+                same_level = abs((player.y - 1) - self.y) < 2.5
+                if close and same_level:
+                    damage_player(ENEMY_DAMAGE)
+                self.state, self.state_t = 'recover', 0
+                self.refresh_color()
+        elif self.state == 'recover':
+            if self.state_t >= 0.8:
+                self.state, self.state_t = 'chase', 0
+
+def respawn_enemy(x, z):
+    # wait until the player has moved away so it doesn't spawn on top of them
+    if Vec3(player.x - x, 0, player.z - z).length() < 3:
+        invoke(respawn_enemy, x, z, delay=1)
+    else:
+        Enemy(x, z)
+
+Enemy(6, -6)
+Enemy(-6, -6)
+Enemy(0, -14)
 
 # ---------- Third person camera ----------
 cam_pivot = Entity(position=player.position + Vec3(0, 1.5, 0), rotation_x=15)
@@ -140,6 +264,32 @@ camera.parent = cam_pivot
 camera.position = (0, 0, -10)
 camera.rotation = (0, 0, 0)
 mouse.locked = True
+
+def ease_yaw(goal, speed):
+    """Turn the camera toward a yaw angle the short way round."""
+    diff = (goal - cam_pivot.rotation_y + 180) % 360 - 180
+    cam_pivot.rotation_y += diff * min(1, speed * time.dt)
+
+# ---------- Z-targeting ----------
+def acquire_target():
+    best, best_d = None, TARGET_RANGE
+    for t in targets:
+        d = Vec3(t.x - player.x, 0, t.z - player.z).length()
+        if d < best_d:
+            best, best_d = t, d
+    return best
+
+def press_target():
+    player.target = acquire_target()
+    player.recenter = Z_TARGET_HOLD and player.target is None
+
+def release_target():
+    player.target = None
+    player.recenter = False
+
+def face_target():
+    if player.target is not None:
+        player.look_at(Vec3(player.target.x, player.y, player.target.z))
 
 # ---------- Movement helpers ----------
 def get_direction():
@@ -158,9 +308,15 @@ def move_player(delta, can_climb=False):
             continue
         step = 1 if d > 0 else -1
         dir_vec = Vec3(step, 0, 0) if axis == 'x' else Vec3(0, 0, step)
-        knee = Vec3(player.x, player.y - 0.5, player.z)
-        hit = raycast(knee, dir_vec, distance=0.55 + abs(d), ignore=[player])
-        if hit.hit:
+        perp = Vec3(0, 0, 1) if axis == 'x' else Vec3(1, 0, 0)
+        hit = None
+        for offset in (0, -0.45, 0.45):   # center first, then both sides of the body
+            origin = Vec3(player.x, player.y - 0.5, player.z) + perp * offset
+            h = raycast(origin, dir_vec, distance=0.55 + abs(d), ignore=[player])
+            if h.hit:
+                hit = h
+                break
+        if hit is not None:
             e = hit.entity
             if (can_climb and player.grounded and getattr(e, 'climbable', False)
                     and abs(d) >= 0.4 * delta.length()):
@@ -188,6 +344,31 @@ def apply_gravity():
         player.grounded = True
     else:
         player.grounded = False
+
+# ---------- Ledge jump ----------
+def check_ledge(direction):
+    """Walking off a high edge makes you leap forward (like Link) instead of dropping straight down."""
+    if not player.grounded:
+        return False
+    # a wall right ahead means this isn't a ledge
+    wall = raycast(Vec3(player.x, player.y - 0.5, player.z), direction,
+                   distance=0.9, ignore=[player])
+    if wall.hit:
+        return False
+    # look at the ground just past your feet
+    probe = Vec3(player.x, player.y, player.z) + direction * 0.6
+    ahead = raycast(probe, Vec3(0, -1, 0), distance=100, ignore=[player])
+    if not ahead.hit:
+        return False
+    drop = (player.y - 1.02) - ahead.world_point.y
+    if drop > LEDGE_DROP_MIN:
+        player.jumping = True
+        player.jump_dir = direction
+        player.vy = LEDGE_JUMP_UP
+        player.grounded = False
+        player.look_at(player.position + direction)
+        return True
+    return False
 
 # ---------- Climbing ----------
 def start_climb(block, dir_vec):
@@ -224,6 +405,7 @@ def start_roll():
 
 # ---------- Sword ----------
 def start_attack():
+    face_target()           # when locked on, the swing aims at the target
     player.attacking = True
     player.attack_t = 0
     player.swing_hits = set()
@@ -245,18 +427,51 @@ def update_attack():
                 continue
             to = Vec3(tgt.x - player.x, 0, tgt.z - player.z)
             dist = to.length()
-            if 0 < dist <= SWORD_RANGE and forward.dot(to.normalized()) > 0.3:
-                player.swing_hits.add(tgt)   # one hit per target per swing
-                tgt.take_damage(SWORD_DAMAGE)
+            if not (0 < dist <= SWORD_RANGE and forward.dot(to.normalized()) > 0.3):
+                continue
+            if abs(tgt.y - (player.y - 1)) > 2.5:       # too far above or below
+                continue
+            los = raycast(Vec3(player.x, player.y, player.z), to.normalized(),
+                          distance=dist, ignore=[player, tgt.body])
+            if los.hit:                                  # a wall is in the way
+                continue
+            player.swing_hits.add(tgt)                   # one hit per target per swing
+            tgt.take_damage(SWORD_DAMAGE)
     if t >= 1:
         end_attack()
 
 # ---------- Main loop ----------
 def update():
+    # drop the lock-on if the target died or got too far away
+    t = player.target
+    if t is not None and (t.dead or Vec3(t.x - player.x, 0, t.z - player.z).length() > TARGET_BREAK_RANGE):
+        release_target()
+
+    # camera
     cam_pivot.position = lerp(cam_pivot.position,
                               player.position + Vec3(0, 1.5, 0), 10 * time.dt)
-    cam_pivot.rotation_y += mouse.velocity[0] * 40
-    cam_pivot.rotation_x = clamp(cam_pivot.rotation_x - mouse.velocity[1] * 40, -5, 55)
+    if player.target is not None:
+        # locked on: swing behind the player so the target is straight ahead
+        to = player.target.position - player.position
+        ease_yaw(math.degrees(math.atan2(to.x, to.z)), 8)
+        cam_pivot.rotation_x = lerp(cam_pivot.rotation_x, 18, min(1, 6 * time.dt))
+    elif player.recenter:
+        # nothing to lock on to: swing behind the way you're facing
+        ease_yaw(player.rotation_y, 8)
+        cam_pivot.rotation_x = lerp(cam_pivot.rotation_x, 15, min(1, 6 * time.dt))
+    else:
+        cam_pivot.rotation_y += mouse.velocity[0] * 40
+        cam_pivot.rotation_x = clamp(cam_pivot.rotation_x - mouse.velocity[1] * 40, -5, 55)
+
+    # lock-on visuals
+    locked = player.target is not None
+    top_bar.enabled = locked
+    bottom_bar.enabled = locked
+    marker.enabled = locked
+    if locked:
+        marker.t += time.dt
+        marker.position = player.target.position + Vec3(0, 3.6 + math.sin(marker.t * 5) * 0.15, 0)
+        marker.rotation_y += 180 * time.dt
 
     if player.dead:
         return
@@ -271,6 +486,12 @@ def update():
         return
 
     apply_gravity()
+
+    if player.jumping:        # mid-leap: fly forward until you land
+        move_player(player.jump_dir * LEDGE_JUMP_SPEED * time.dt)
+        if player.grounded:
+            player.jumping = False
+        return
 
     if player.rolling:
         move_player(player.roll_dir * ROLL_SPEED * time.dt)
@@ -287,23 +508,37 @@ def update():
         return
 
     direction = get_direction()
+    started_climb = False
     if direction:
-        if not move_player(direction * WALK_SPEED * time.dt, can_climb=True):
-            player.look_at(player.position + direction)
+        started_climb = move_player(direction * WALK_SPEED * time.dt, can_climb=True)
+    if not started_climb:
+        if direction and check_ledge(direction):
+            return                                          # leap off the edge
+        if player.target is not None:
+            face_target()                                   # strafe around the target
+        elif direction:
+            player.look_at(player.position + direction)     # face the way you walk
 
 def input(key):
     if key == 'escape':
         quit()
-    if player.dead or player.climbing:
+    if key == 'right mouse up' and Z_TARGET_HOLD:
+        release_target()
+    if key == 'k':      # test key: take 20 damage (works any time)
+        damage_player(20)
+    if key == 'h' and not player.dead:     # test key: heal 20
+        player.hp = min(PLAYER_MAX_HP, player.hp + 20)
+        update_hp_bar()
+    if player.dead or player.climbing or player.jumping:
         return
+    if key == 'right mouse down':
+        if Z_TARGET_HOLD or player.target is None:
+            press_target()
+        else:
+            release_target()
     if key == 'space' and not player.rolling and player.roll_cooldown <= 0:
         start_roll()
     if key == 'left mouse down' and not player.rolling and not player.attacking:
         start_attack()
-    if key == 'k':      # test key: take 20 damage
-        damage_player(20)
-    if key == 'h':      # test key: heal 20
-        player.hp = min(PLAYER_MAX_HP, player.hp + 20)
-        update_hp_bar()
 
 app.run()
