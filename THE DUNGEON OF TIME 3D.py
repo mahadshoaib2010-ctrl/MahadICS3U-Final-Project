@@ -1,6 +1,7 @@
 from ursina import *
 import random
 import math
+from collections import deque
 
 app = Ursina()
 window.title = 'The Dungeon of Time 3D'
@@ -36,17 +37,41 @@ Z_TARGET_HOLD = True     # True = hold right mouse, False = click to lock / clic
 TARGET_RANGE = 20        # how close an enemy must be to lock on
 TARGET_BREAK_RANGE = 28  # lock-on drops if the enemy gets farther than this
 
+# ---------- Time slow (cooldown ability) ----------
+TIME_SLOW_KEY = 'e'
+TIME_SLOW_FACTOR = 0.3      # enemies move at 30% speed while it is active (you stay normal speed)
+TIME_SLOW_DURATION = 4      # seconds it lasts
+TIME_SLOW_COOLDOWN = 12     # seconds until you can use it again (starts when the slow ends)
+
+# ---------- Rewind (item from boss rooms, NO cooldown) ----------
+REWIND_SECONDS = 5          # how far back it takes you (position AND health)
+REWIND_MIN_SECONDS = 0.5    # refuse if there is less than this to go back to (so the item isn't wasted)
+REWIND_INVULN = 0.75        # short protection after rewinding
+REWIND_MAX_CARRY = 3        # how many rewind items you can hold
+REWIND_PICKUP_RANGE = 1.8
+REWIND_SPAWN_MIN = 20       # a new item appears every 20-50 seconds (random), one on the map at a time
+REWIND_SPAWN_MAX = 50
+# placeholder for the boss rooms: swap these for the real boss-room item spots later
+REWIND_SPAWN_POINTS = [(22, 22), (-22, 22), (22, -22), (-22, -22), (0, -30)]
+LOSE_ITEMS_ON_DEATH = False
+
+# TEMPORARY until the menu exists: this key cycles the equipped item (sword -> rewind -> sword ...)
+EQUIP_KEY = 'q'
+
 # ---------- World ----------
 ground = Entity(model='plane', scale=80, texture='grass',
                 texture_scale=(20, 20), collider='box')
 
-random.seed(1)
+pillars = []
+random.seed(1)          # same pillar layout every launch
 for _ in range(25):
     x, z = random.uniform(-35, 35), random.uniform(-35, 35)
     if abs(x) < 14 and -14 < z < 28:   # keep the start, enemy, and climbing areas clear
         continue
-    Entity(model='cube', color=color.gray, position=(x, 2, z),
-           scale=(2, 4, 2), collider='box')
+    pillars.append(Entity(model='cube', color=color.gray, position=(x, 2, z),
+                          scale=(2, 4, 2), collider='box'))
+
+random.seed()           # from here on random really is random (item timing, enemy sidesteps)
 
 def make_block(x, z, w, d, h, climbable=True):
     b = Entity(model='cube', color=color.brown if climbable else color.dark_gray,
@@ -60,6 +85,11 @@ make_block(0, 12, 4, 4, 2.5)
 make_block(0, 16, 4, 4, 5)
 make_block(0, 20, 4, 4, 7.5)
 make_block(-9, 12, 6, 2, 8, climbable=False)
+
+# ---------- Time state ----------
+class TimeState:
+    speed = 1.0              # 1.0 = normal. Enemies multiply their time by this.
+time_state = TimeState()
 
 # ---------- Player ----------
 player = Entity(model='cube', color=color.azure, scale=(1, 2, 1), position=(0, 1.02, 0))
@@ -82,6 +112,12 @@ player.invuln = 0
 player.dead = False
 player.target = None       # the enemy you're Z-targeting
 player.recenter = False    # camera swings behind you when nothing is in range
+player.clock = 0           # our own seconds counter (not slowed by time slow)
+player.history = deque()   # (time, position, hp) snapshots for rewind
+player.items = {'rewind': 0}
+player.equipped = 'sword'  # 'sword' or 'rewind'
+player.slow_left = 0
+player.slow_cooldown = 0
 
 # ---------- Sword (only visible while swinging) ----------
 sword = Entity(enabled=False)
@@ -94,6 +130,15 @@ hp_bg = Entity(parent=camera.ui, model='quad', color=color.black66,
                origin=(-.5, 0), position=(-0.85, 0.45), scale=(0.4, 0.035))
 hp_fill = Entity(parent=camera.ui, model='quad', color=color.red,
                  origin=(-.5, 0), position=(-0.85, 0.45, -0.01), scale=(0.4, 0.035))
+item_text = Text(text='', parent=camera.ui, position=(-0.85, 0.40), scale=0.9)
+Text(text='TIME SLOW [E]', parent=camera.ui, position=(-0.85, 0.365), scale=0.9)
+slow_bg = Entity(parent=camera.ui, model='quad', color=color.black66,
+                 origin=(-.5, 0), position=(-0.85, 0.335), scale=(0.4, 0.025))
+slow_fill = Entity(parent=camera.ui, model='quad', color=color.lime,
+                   origin=(-.5, 0), position=(-0.85, 0.335, -0.01), scale=(0.4, 0.025))
+slow_tint = Entity(parent=camera.ui, model='quad', color=Color(0.2, 0.4, 1, 0.18), scale=(3, 3), z=2)
+slow_tint.enabled = False
+flash = Entity(parent=camera.ui, model='quad', color=Color(1, 1, 1, 0), scale=(3, 3), z=-1)
 death_text = Text(text='YOU DIED', origin=(0, 0), scale=3, color=color.red)
 death_text.enabled = False
 
@@ -112,6 +157,12 @@ marker.enabled = False
 def update_hp_bar():
     hp_fill.scale_x = 0.4 * max(player.hp, 0) / PLAYER_MAX_HP
 
+def update_item_text():
+    if player.equipped == 'rewind':
+        item_text.text = f'EQUIPPED: REWIND x{player.items["rewind"]}'
+    else:
+        item_text.text = f'EQUIPPED: SWORD   (rewind x{player.items["rewind"]})'
+
 def damage_player(amount):
     """Enemies call this. Rolling and the hit cooldown protect you."""
     if player.dead or player.rolling or player.invuln > 0:
@@ -125,6 +176,8 @@ def damage_player(amount):
         player.target = None
         player.recenter = False
         sword.enabled = False
+        cancel_time_slow()              # normal speed while you are dead
+        player.history.clear()
         death_text.enabled = True
         invoke(respawn, delay=2)
 
@@ -140,7 +193,14 @@ def respawn():
     player.invuln = 0
     player.visible = True
     death_text.enabled = False
+    player.history.clear()          # you can never rewind to before you died
+    cancel_time_slow()
+    player.slow_cooldown = 0
+    if LOSE_ITEMS_ON_DEATH:
+        player.items['rewind'] = 0
+        player.equipped = 'sword'
     update_hp_bar()
+    update_item_text()
 
 # ---------- Enemies ----------
 targets = []
@@ -154,6 +214,7 @@ class Enemy(Entity):
         self.state = 'idle'      # idle -> chase -> windup -> recover -> chase ...
         self.state_t = 0
         self.knock = Vec3(0, 0, 0)
+        self.side = random.choice((-1, 1))   # which way to sidestep around walls
         self.dead = False
         self.base_color = color.red
         self.body = Entity(parent=self, model='cube', color=self.base_color,
@@ -171,8 +232,18 @@ class Enemy(Entity):
             return
         self.body.color = color.yellow if self.state == 'windup' else self.base_color
 
-    def step(self, delta):
-        """Move with wall collision (same idea as the player)."""
+    def step(self, delta, slide=False):
+        """Move with wall collision (same idea as the player).
+        slide=True: if a wall blocks us, sidestep around it instead of getting stuck."""
+        start = Vec3(self.x, 0, self.z)
+        self.move_axes(delta)
+        if slide and delta.length() > 0:
+            moved = (Vec3(self.x, 0, self.z) - start).length()
+            if moved < delta.length() * 0.3:               # barely moved = blocked
+                side = Vec3(-delta.z, 0, delta.x).normalized() * delta.length() * self.side
+                self.move_axes(side)
+
+    def move_axes(self, delta):
         for axis in ('x', 'z'):
             d = delta.x if axis == 'x' else delta.z
             if d == 0:
@@ -216,9 +287,10 @@ class Enemy(Entity):
     def update(self):
         if self.dead:
             return
+        dt = time.dt * time_state.speed      # time slow makes enemies use less time
         if self.knock.length() > 0.2:       # knockback slide
-            self.step(self.knock * time.dt)
-            self.knock = lerp(self.knock, Vec3(0, 0, 0), min(1, 8 * time.dt))
+            self.step(self.knock * dt)
+            self.knock = lerp(self.knock, Vec3(0, 0, 0), min(1, 8 * dt))
         to = Vec3(player.x - self.x, 0, player.z - self.z)
         dist = to.length()
         if AGGRO_ON_SIGHT and dist < SIGHT_RANGE:
@@ -228,16 +300,16 @@ class Enemy(Entity):
         if self.state == 'idle':
             self.state = 'chase'
         self.look_at(Vec3(player.x, self.y, player.z))
-        self.state_t += time.dt
+        self.state_t += dt
         if self.state == 'chase':
             if dist > ENEMY_ATTACK_RANGE:
-                self.step(to.normalized() * ENEMY_SPEED * time.dt)
+                self.step(to.normalized() * ENEMY_SPEED * dt, slide=True)
             else:
                 self.state, self.state_t = 'windup', 0     # starts flashing yellow
                 self.refresh_color()
         elif self.state == 'windup':
             if self.state_t >= 0.5:
-                close = dist <= ENEMY_ATTACK_RANGE + 0.6
+                close = dist <= ENEMY_ATTACK_RANGE + 0.6 + 0.001   # tiny tolerance for float rounding
                 same_level = abs((player.y - 1) - self.y) < 2.5
                 if close and same_level:
                     damage_player(ENEMY_DAMAGE)
@@ -275,7 +347,12 @@ def acquire_target():
     best, best_d = None, TARGET_RANGE
     for t in targets:
         d = Vec3(t.x - player.x, 0, t.z - player.z).length()
-        if d < best_d:
+        if 0 < d < best_d:
+            los = raycast(Vec3(player.x, player.y, player.z),
+                          Vec3(t.x - player.x, 0, t.z - player.z).normalized(),
+                          distance=d, ignore=[player, t.body])
+            if los.hit:                 # a wall is in the way, can't lock on
+                continue
             best, best_d = t, d
     return best
 
@@ -440,6 +517,101 @@ def update_attack():
     if t >= 1:
         end_attack()
 
+# ---------- Time slow ----------
+def start_time_slow():
+    if player.dead or player.slow_left > 0 or player.slow_cooldown > 0:
+        return False
+    player.slow_left = TIME_SLOW_DURATION
+    time_state.speed = TIME_SLOW_FACTOR
+    return True
+
+def cancel_time_slow():
+    """Stop the slow with no cooldown (used when you die)."""
+    player.slow_left = 0
+    time_state.speed = 1.0
+
+def end_time_slow():
+    cancel_time_slow()
+    player.slow_cooldown = TIME_SLOW_COOLDOWN
+
+# ---------- Rewind ----------
+def use_rewind():
+    """Take you back REWIND_SECONDS: position and health. Needs an item and you must be alive."""
+    if player.dead or player.items['rewind'] <= 0 or not player.history:
+        return False
+    when, pos, hp = player.history[0]                 # oldest snapshot = about REWIND_SECONDS ago
+    if player.clock - when < REWIND_MIN_SECONDS:      # nothing worth going back to
+        return False
+    player.items['rewind'] -= 1
+    player.position = Vec3(pos)
+    player.hp = max(player.hp, hp)                    # rewind can give health back, never take it
+    player.vy = 0
+    player.rolling = player.attacking = player.climbing = player.jumping = False
+    player.rotation_x = 0
+    sword.enabled = False
+    player.invuln = REWIND_INVULN
+    player.history.clear()                            # start recording again from here
+    player.history.append((player.clock, Vec3(player.position), player.hp))
+    if player.items['rewind'] == 0:
+        player.equipped = 'sword'
+    update_hp_bar()
+    update_item_text()
+    flash.color = Color(1, 1, 1, 0.6)
+    flash.animate_color(Color(1, 1, 1, 0), duration=0.4)
+    return True
+
+def cycle_equipped():
+    """TEMPORARY stand-in for the menu: sword <-> rewind (only if you own one)."""
+    if player.equipped == 'sword' and player.items['rewind'] > 0:
+        player.equipped = 'rewind'
+    else:
+        player.equipped = 'sword'
+    update_item_text()
+
+def use_equipped():
+    if player.equipped == 'rewind':
+        use_rewind()
+    else:
+        start_attack()
+
+# ---------- Rewind item pickups ----------
+rewind_pickups = []
+
+class RewindPickup(Entity):
+    def __init__(self, x, z):
+        super().__init__(model='cube', color=color.cyan, position=(x, 1, z),
+                         scale=0.7, rotation=(45, 0, 45))
+        self.t = 0
+        rewind_pickups.append(self)
+
+    def update(self):
+        self.t += time.dt
+        self.rotation_y += 120 * time.dt
+        self.y = 1 + math.sin(self.t * 3) * 0.15
+        if player.dead or player.items['rewind'] >= REWIND_MAX_CARRY:
+            return
+        near = Vec3(player.x - self.x, 0, player.z - self.z).length() <= REWIND_PICKUP_RANGE
+        if near and abs(player.y - self.y) < 2.5:     # roughly on the same level
+            player.items['rewind'] += 1
+            rewind_pickups.remove(self)
+            update_item_text()
+            destroy(self)
+
+def next_spawn_delay():
+    return random.uniform(REWIND_SPAWN_MIN, REWIND_SPAWN_MAX)
+
+def spawn_rewind_item():
+    invoke(spawn_rewind_item, delay=next_spawn_delay())    # always line up the next try
+    if rewind_pickups:                                      # only one on the map at a time
+        return
+    spots = [p for p in REWIND_SPAWN_POINTS
+             if all(math.hypot(p[0] - q.x, p[1] - q.z) > 3 for q in pillars)]
+    if spots:
+        x, z = random.choice(spots)
+        RewindPickup(x, z)
+
+invoke(spawn_rewind_item, delay=next_spawn_delay())
+
 # ---------- Main loop ----------
 def update():
     # drop the lock-on if the target died or got too far away
@@ -476,10 +648,39 @@ def update():
     if player.dead:
         return
 
+    # still holding the lock button but the target died/dropped: grab the next one
+    if (Z_TARGET_HOLD and held_keys['right mouse'] and player.target is None
+            and not player.recenter and not player.climbing and not player.jumping):
+        press_target()
+
     player.roll_cooldown = max(0, player.roll_cooldown - time.dt)
     if player.invuln > 0:
         player.invuln = max(0, player.invuln - time.dt)
         player.visible = player.invuln == 0 or int(player.invuln * 14) % 2 == 0  # flicker
+
+    # time slow timers + bar
+    if player.slow_left > 0:
+        player.slow_left -= time.dt
+        if player.slow_left <= 0:
+            end_time_slow()
+    elif player.slow_cooldown > 0:
+        player.slow_cooldown = max(0, player.slow_cooldown - time.dt)
+    slow_tint.enabled = player.slow_left > 0
+    if player.slow_left > 0:
+        slow_fill.color = color.azure
+        slow_fill.scale_x = 0.4 * player.slow_left / TIME_SLOW_DURATION
+    elif player.slow_cooldown > 0:
+        slow_fill.color = color.gray
+        slow_fill.scale_x = 0.4 * (1 - player.slow_cooldown / TIME_SLOW_COOLDOWN)
+    else:
+        slow_fill.color = color.lime
+        slow_fill.scale_x = 0.4
+
+    # remember where you were (for rewind)
+    player.clock += time.dt
+    player.history.append((player.clock, Vec3(player.position), player.hp))
+    while player.clock - player.history[0][0] > REWIND_SECONDS:
+        player.history.popleft()
 
     if player.climbing:
         update_climb()
@@ -529,8 +730,12 @@ def input(key):
     if key == 'h' and not player.dead:     # test key: heal 20
         player.hp = min(PLAYER_MAX_HP, player.hp + 20)
         update_hp_bar()
+    if key == TIME_SLOW_KEY:
+        start_time_slow()                  # checks for dead / cooldown itself
     if player.dead or player.climbing or player.jumping:
         return
+    if key == EQUIP_KEY:
+        cycle_equipped()
     if key == 'right mouse down':
         if Z_TARGET_HOLD or player.target is None:
             press_target()
@@ -539,6 +744,8 @@ def input(key):
     if key == 'space' and not player.rolling and player.roll_cooldown <= 0:
         start_roll()
     if key == 'left mouse down' and not player.rolling and not player.attacking:
-        start_attack()
+        use_equipped()
+
+update_item_text()
 
 app.run()
