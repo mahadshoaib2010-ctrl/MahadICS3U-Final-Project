@@ -43,6 +43,11 @@ TIME_SLOW_FACTOR = 0.3      # enemies move at 30% speed while it is active (you 
 TIME_SLOW_DURATION = 4      # seconds it lasts
 TIME_SLOW_COOLDOWN = 12     # seconds until you can use it again (starts when the slow ends)
 
+# ---------- Time stop (very long cooldown ability) ----------
+TIME_STOP_KEY = 'r'         # TEMPORARY until the ability menu exists (the menu will pick the ability)
+TIME_STOP_DURATION = 3      # seconds time is stopped
+TIME_STOP_COOLDOWN = 90     # seconds until you can use it again (starts when time restarts)
+
 # ---------- Rewind (item from boss rooms, NO cooldown) ----------
 REWIND_SECONDS = 5          # how far back it takes you (position AND health)
 REWIND_MIN_SECONDS = 0.5    # refuse if there is less than this to go back to (so the item isn't wasted)
@@ -91,6 +96,15 @@ class TimeState:
     speed = 1.0              # 1.0 = normal. Enemies multiply their time by this.
 time_state = TimeState()
 
+def refresh_time_speed():
+    """Enemy time speed: stopped beats slowed beats normal."""
+    if player.stop_left > 0:
+        time_state.speed = 0.0
+    elif player.slow_left > 0:
+        time_state.speed = TIME_SLOW_FACTOR
+    else:
+        time_state.speed = 1.0
+
 # ---------- Player ----------
 player = Entity(model='cube', color=color.azure, scale=(1, 2, 1), position=(0, 1.02, 0))
 Entity(parent=player, model='cube', color=color.white,
@@ -118,6 +132,8 @@ player.items = {'rewind': 0}
 player.equipped = 'sword'  # 'sword' or 'rewind'
 player.slow_left = 0
 player.slow_cooldown = 0
+player.stop_left = 0
+player.stop_cooldown = 0
 
 # ---------- Sword (only visible while swinging) ----------
 sword = Entity(enabled=False)
@@ -136,6 +152,13 @@ slow_bg = Entity(parent=camera.ui, model='quad', color=color.black66,
                  origin=(-.5, 0), position=(-0.85, 0.335), scale=(0.4, 0.025))
 slow_fill = Entity(parent=camera.ui, model='quad', color=color.lime,
                    origin=(-.5, 0), position=(-0.85, 0.335, -0.01), scale=(0.4, 0.025))
+Text(text='TIME STOP [R]', parent=camera.ui, position=(-0.85, 0.30), scale=0.9)
+stop_bg = Entity(parent=camera.ui, model='quad', color=color.black66,
+                 origin=(-.5, 0), position=(-0.85, 0.27), scale=(0.4, 0.025))
+stop_fill = Entity(parent=camera.ui, model='quad', color=color.lime,
+                   origin=(-.5, 0), position=(-0.85, 0.27, -0.01), scale=(0.4, 0.025))
+stop_tint = Entity(parent=camera.ui, model='quad', color=Color(0.9, 0.8, 0.3, 0.16), scale=(3, 3), z=2.05)
+stop_tint.enabled = False
 slow_tint = Entity(parent=camera.ui, model='quad', color=Color(0.2, 0.4, 1, 0.18), scale=(3, 3), z=2)
 slow_tint.enabled = False
 flash = Entity(parent=camera.ui, model='quad', color=Color(1, 1, 1, 0), scale=(3, 3), z=-1)
@@ -177,6 +200,7 @@ def damage_player(amount):
         player.recenter = False
         sword.enabled = False
         cancel_time_slow()              # normal speed while you are dead
+        cancel_time_stop()
         player.history.clear()
         death_text.enabled = True
         invoke(respawn, delay=2)
@@ -216,6 +240,7 @@ class Enemy(Entity):
         self.knock = Vec3(0, 0, 0)
         self.side = random.choice((-1, 1))   # which way to sidestep around walls
         self.dead = False
+        self.stored = 0          # damage you did while time was stopped
         self.base_color = color.red
         self.body = Entity(parent=self, model='cube', color=self.base_color,
                            scale=(1.2, 2, 1.2), y=1, collider='box')
@@ -225,6 +250,8 @@ class Enemy(Entity):
                              scale=(1.5, 0.2), y=2.7, billboard=True)
         self.bar_fill = Entity(parent=self.bar_bg, model='quad', color=color.lime,
                                origin=(-.5, 0), x=-.5, z=-.01, scale=(1, 0.8))
+        self.stored_text = Text(text='', parent=self, y=3.3, scale=14, origin=(0, 0),
+                                billboard=True, color=color.yellow)
         targets.append(self)
 
     def refresh_color(self):
@@ -262,6 +289,21 @@ class Enemy(Entity):
         self.z = clamp(self.z, -BOUNDARY, BOUNDARY)
 
     def take_damage(self, amount):
+        if player.stop_left > 0:                 # time is stopped: remember the hit, apply it later
+            self.stored += amount
+            self.stored_text.text = f'-{self.stored}'
+            self.body.color = color.white
+            invoke(self.refresh_color, delay=0.1)
+            return
+        self.apply_damage(amount)
+
+    def release_stored_damage(self):
+        amount, self.stored = self.stored, 0
+        self.stored_text.text = ''
+        if amount > 0:
+            self.apply_damage(amount)
+
+    def apply_damage(self, amount):
         self.hp -= amount
         self.bar_fill.scale_x = max(self.hp, 0) / self.max_hp
         if self.hp <= 0:
@@ -286,6 +328,8 @@ class Enemy(Entity):
 
     def update(self):
         if self.dead:
+            return
+        if time_state.speed == 0:                # time is stopped: frozen solid
             return
         dt = time.dt * time_state.speed      # time slow makes enemies use less time
         if self.knock.length() > 0.2:       # knockback slide
@@ -522,17 +566,45 @@ def start_time_slow():
     if player.dead or player.slow_left > 0 or player.slow_cooldown > 0:
         return False
     player.slow_left = TIME_SLOW_DURATION
-    time_state.speed = TIME_SLOW_FACTOR
+    refresh_time_speed()
     return True
 
 def cancel_time_slow():
     """Stop the slow with no cooldown (used when you die)."""
     player.slow_left = 0
-    time_state.speed = 1.0
+    slow_tint.enabled = False       # update() stops running when you die, so switch it off here
+    refresh_time_speed()
 
 def end_time_slow():
     cancel_time_slow()
     player.slow_cooldown = TIME_SLOW_COOLDOWN
+
+# ---------- Time stop ----------
+def start_time_stop():
+    if player.dead or player.stop_left > 0 or player.stop_cooldown > 0:
+        return False
+    player.stop_left = TIME_STOP_DURATION
+    refresh_time_speed()
+    return True
+
+def end_time_stop():
+    """Time restarts: every enemy takes all the damage you stored on it, all at once."""
+    player.stop_left = 0
+    refresh_time_speed()
+    player.stop_cooldown = TIME_STOP_COOLDOWN
+    for e in list(targets):
+        e.release_stored_damage()
+
+def cancel_time_stop():
+    """You died while time was stopped: time restarts, stored damage is thrown away."""
+    if player.stop_left > 0:
+        player.stop_left = 0
+        player.stop_cooldown = TIME_STOP_COOLDOWN     # you did use it
+    stop_tint.enabled = False         # update() stops running when you die, so switch it off here
+    refresh_time_speed()
+    for e in list(targets):
+        e.stored = 0
+        e.stored_text.text = ''
 
 # ---------- Rewind ----------
 def use_rewind():
@@ -676,6 +748,24 @@ def update():
         slow_fill.color = color.lime
         slow_fill.scale_x = 0.4
 
+    # time stop timers + bar
+    if player.stop_left > 0:
+        player.stop_left -= time.dt
+        if player.stop_left <= 0:
+            end_time_stop()
+    elif player.stop_cooldown > 0:
+        player.stop_cooldown = max(0, player.stop_cooldown - time.dt)
+    stop_tint.enabled = player.stop_left > 0
+    if player.stop_left > 0:
+        stop_fill.color = color.gold
+        stop_fill.scale_x = 0.4 * player.stop_left / TIME_STOP_DURATION
+    elif player.stop_cooldown > 0:
+        stop_fill.color = color.gray
+        stop_fill.scale_x = 0.4 * (1 - player.stop_cooldown / TIME_STOP_COOLDOWN)
+    else:
+        stop_fill.color = color.lime
+        stop_fill.scale_x = 0.4
+
     # remember where you were (for rewind)
     player.clock += time.dt
     player.history.append((player.clock, Vec3(player.position), player.hp))
@@ -732,6 +822,8 @@ def input(key):
         update_hp_bar()
     if key == TIME_SLOW_KEY:
         start_time_slow()                  # checks for dead / cooldown itself
+    if key == TIME_STOP_KEY:
+        start_time_stop()                  # (the ability menu will call these later)
     if player.dead or player.climbing or player.jumping:
         return
     if key == EQUIP_KEY:
