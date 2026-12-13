@@ -71,10 +71,9 @@ pillars = []
 random.seed(1)          # same pillar layout every launch
 for _ in range(25):
     x, z = random.uniform(-35, 35), random.uniform(-35, 35)
-    if abs(x) < 14 and -14 < z < 28:   # keep the start, enemy, and climbing areas clear
-        continue
-    pillars.append(Entity(model='cube', color=color.gray, position=(x, 2, z),
-                          scale=(2, 4, 2), collider='box'))
+    if not (abs(x) < 14 and -14 < z < 28):   # keep the start, enemy, and climbing areas clear
+        pillars.append(Entity(model='cube', color=color.gray, position=(x, 2, z),
+                              scale=(2, 4, 2), collider='box'))
 
 random.seed()           # from here on random really is random (item timing, enemy sidesteps)
 
@@ -273,18 +272,16 @@ class Enemy(Entity):
     def move_axes(self, delta):
         for axis in ('x', 'z'):
             d = delta.x if axis == 'x' else delta.z
-            if d == 0:
-                continue
-            s = 1 if d > 0 else -1
-            dir_vec = Vec3(s, 0, 0) if axis == 'x' else Vec3(0, 0, s)
-            hit = raycast(Vec3(self.x, 0.5, self.z), dir_vec,
-                          distance=0.7 + abs(d), ignore=[self.body])
-            if hit.hit:
-                continue
-            if axis == 'x':
-                self.x += d
-            else:
-                self.z += d
+            if d != 0:
+                s = 1 if d > 0 else -1
+                dir_vec = Vec3(s, 0, 0) if axis == 'x' else Vec3(0, 0, s)
+                hit = raycast(Vec3(self.x, 0.5, self.z), dir_vec,
+                              distance=0.7 + abs(d), ignore=[self.body])
+                if not hit.hit:                  # only move if nothing is in the way
+                    if axis == 'x':
+                        self.x += d
+                    else:
+                        self.z += d
         self.x = clamp(self.x, -BOUNDARY, BOUNDARY)
         self.z = clamp(self.z, -BOUNDARY, BOUNDARY)
 
@@ -395,9 +392,8 @@ def acquire_target():
             los = raycast(Vec3(player.x, player.y, player.z),
                           Vec3(t.x - player.x, 0, t.z - player.z).normalized(),
                           distance=d, ignore=[player, t.body])
-            if los.hit:                 # a wall is in the way, can't lock on
-                continue
-            best, best_d = t, d
+            if not los.hit:             # a wall in the way means you can't lock on
+                best, best_d = t, d
     return best
 
 def press_target():
@@ -425,31 +421,30 @@ def move_player(delta, can_climb=False):
     """Move with wall collision. Returns True if a ledge climb started."""
     for axis in ('x', 'z'):
         d = delta.x if axis == 'x' else delta.z
-        if d == 0:
-            continue
-        step = 1 if d > 0 else -1
-        dir_vec = Vec3(step, 0, 0) if axis == 'x' else Vec3(0, 0, step)
-        perp = Vec3(0, 0, 1) if axis == 'x' else Vec3(1, 0, 0)
-        hit = None
-        for offset in (0, -0.45, 0.45):   # center first, then both sides of the body
-            origin = Vec3(player.x, player.y - 0.5, player.z) + perp * offset
-            h = raycast(origin, dir_vec, distance=0.55 + abs(d), ignore=[player])
-            if h.hit:
-                hit = h
-                break
-        if hit is not None:
-            e = hit.entity
-            if (can_climb and player.grounded and getattr(e, 'climbable', False)
-                    and abs(d) >= 0.4 * delta.length()):
-                height = e.top - (player.y - 1)
-                if 0.3 < height <= MAX_CLIMB:
-                    start_climb(e, dir_vec)
-                    return True
-            continue   # blocked on this axis
-        if axis == 'x':
-            player.x += d
-        else:
-            player.z += d
+        if d != 0:
+            step = 1 if d > 0 else -1
+            dir_vec = Vec3(step, 0, 0) if axis == 'x' else Vec3(0, 0, step)
+            perp = Vec3(0, 0, 1) if axis == 'x' else Vec3(1, 0, 0)
+            hit = None
+            for offset in (0, -0.45, 0.45):   # center first, then both sides of the body
+                if hit is None:               # once a wall is found, stop looking
+                    origin = Vec3(player.x, player.y - 0.5, player.z) + perp * offset
+                    h = raycast(origin, dir_vec, distance=0.55 + abs(d), ignore=[player])
+                    if h.hit:
+                        hit = h
+            if hit is not None:               # blocked on this axis (unless it is a climb)
+                e = hit.entity
+                if (can_climb and player.grounded and getattr(e, 'climbable', False)
+                        and abs(d) >= 0.4 * delta.length()):
+                    height = e.top - (player.y - 1)
+                    if 0.3 < height <= MAX_CLIMB:
+                        start_climb(e, dir_vec)
+                        return True
+            else:
+                if axis == 'x':
+                    player.x += d
+                else:
+                    player.z += d
     player.x = clamp(player.x, -BOUNDARY, BOUNDARY)
     player.z = clamp(player.z, -BOUNDARY, BOUNDARY)
     return False
@@ -544,20 +539,17 @@ def update_attack():
     if 0.2 < t < 0.8:   # the part of the swing that can actually hit
         forward = Vec3(player.forward.x, 0, player.forward.z).normalized()
         for tgt in targets[:]:
-            if tgt in player.swing_hits:
-                continue
-            to = Vec3(tgt.x - player.x, 0, tgt.z - player.z)
-            dist = to.length()
-            if not (0 < dist <= SWORD_RANGE and forward.dot(to.normalized()) > 0.3):
-                continue
-            if abs(tgt.y - (player.y - 1)) > 2.5:       # too far above or below
-                continue
-            los = raycast(Vec3(player.x, player.y, player.z), to.normalized(),
-                          distance=dist, ignore=[player, tgt.body])
-            if los.hit:                                  # a wall is in the way
-                continue
-            player.swing_hits.add(tgt)                   # one hit per target per swing
-            tgt.take_damage(SWORD_DAMAGE)
+            if tgt not in player.swing_hits:
+                to = Vec3(tgt.x - player.x, 0, tgt.z - player.z)
+                dist = to.length()
+                in_front = 0 < dist <= SWORD_RANGE and forward.dot(to.normalized()) > 0.3
+                same_level = abs(tgt.y - (player.y - 1)) <= 2.5      # not too far above or below
+                if in_front and same_level:
+                    los = raycast(Vec3(player.x, player.y, player.z), to.normalized(),
+                                  distance=dist, ignore=[player, tgt.body])
+                    if not los.hit:                                  # no wall in the way
+                        player.swing_hits.add(tgt)                   # one hit per target per swing
+                        tgt.take_damage(SWORD_DAMAGE)
     if t >= 1:
         end_attack()
 
@@ -673,7 +665,7 @@ def next_spawn_delay():
     return random.uniform(REWIND_SPAWN_MIN, REWIND_SPAWN_MAX)
 
 def spawn_rewind_item():
-    invoke(spawn_rewind_item, delay=next_spawn_delay())    # always line up the next try
+    invoke(spawn_rewind_item, delay=next_spawn_delay())    # always line up the next attempt
     if rewind_pickups:                                      # only one on the map at a time
         return
     spots = [p for p in REWIND_SPAWN_POINTS
